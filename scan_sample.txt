@@ -1,0 +1,23 @@
+[6260/6260hp 6012/6012mn 3927/3927mv 28qt 3100tnl] >
+scan
+Right here you see:
+     - (Player) (Hidden) (Golden Aura) (White Aura) (Linkdead) Pigmao
+     - (Player) (Red Aura) (White Aura) (Linkdead) Kalal
+     - (Player) (Invis) (Flying) (Golden Aura) (White Aura) Belexus
+     - (Player) (Flying) (Golden Aura) (White Aura) Hipnip
+East from here you see:
+     - (Player) (Flying) (Hidden) (White Aura) (OPK) Cephrael
+2 East from here you see:
+     - Serradwen, the Potionmaster
+3 East from here you see:
+     - Petunia Pennywise
+You see a door to the south.
+West from here you see:
+     - (Player) (Flying) (Hidden) (Translucent) (Golden Aura) (White Aura) (OPK) Inix
+Down from here you see:
+     - (Charmed) (Animated) BrokeN BoneS
+     - (Player) (Flying) (Translucent) (Golden Aura) Trixi
+     - (Player) (Flying) (Red Aura) Khadaji
+     - (Player) (Flying) Tanto
+
+[6260/6260hp 6012/6012mn 3927/3927mv 27qt 3100tnl] >

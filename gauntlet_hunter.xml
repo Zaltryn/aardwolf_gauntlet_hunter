@@ -1,0 +1,1001 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!-- Gauntlet Hunter: MUSHclient plugin for Aardwolf (Lua 5.1). -->
+<muclient>
+<plugin
+   name="Gauntlet_Hunter"
+   author="tiny-llm"
+   id="7a3c91e0d5b24f6a8c1e2d93"
+   language="Lua"
+   purpose="Walk The Gauntlet by trial and error until a target mob is seen"
+   date_written="2026-12-20"
+   requires="4.73"
+   version="1.0"
+   >
+<description trim="y">
+Gauntlet Hunter
+
+Finds a mob inside The Gauntlet maze by trial and error.
+
+Commands:
+  ghunt keyword   start hunting for a mob whose line contains keyword
+  ghunt stop      stop hunting (the map is kept)
+  ghunt status    show whether a hunt is running and how many rooms are mapped
+  ghunt map       list every mapped room: id, name, visits, known exits
+  ghunt reset     forget the map (do this if the maze has re-randomized)
+  ghunt noscan keyword   same hunt, but without scanning (for mobs that only show
+                         when you are in the room, such as 'giant skeleton')
+  ghunt any a, b         stop on any of several names, e.g. ghunt any giant skeleton, bones
+
+Uses the GMCP handler plugin when it is loaded (room ids from GMCP room.info.num).
+Without it, rooms are identified with the mapper's "mapper thisroom" (room ID, area and
+known exits). If the mapper gives no answer, the hunt stops rather than search by text.
+Room ids come from GMCP room.info.num,
+and the zone check uses room.info.zone.
+
+Each room is keyed by its GMCP room id, so rooms that share the name "The Gauntlet"
+stay separate. The plugin walks to unexplored exits first, then takes the
+shortest known route back to the nearest room that still has untried exits.
+After each new room it sends "scan" and walks toward the nearest listed
+target before exploring other exits. It stops as soon as the keyword appears
+in a mob line after the room's [ Exits: ... ] line.
+
+The plugin's command is "ghunt", so Aardwolf's own hunt skill is left alone.
+</description>
+</plugin>
+
+<aliases>
+  <alias
+   match="^ghunt(?:\s+(.*))?$"
+   enabled="y"
+   script="OnHuntAlias"
+   regexp="y"
+   ignore_case="y"
+   sequence="100"
+  >
+  </alias>
+</aliases>
+
+<triggers>
+  <trigger
+   match="^(.*)$"
+   enabled="y"
+   regexp="y"
+   keep_evaluating="y"
+   script="OnHuntLine"
+   sequence="100"
+  >
+  </trigger>
+</triggers>
+
+<script>
+<![CDATA[
+-- ===================================================================
+-- Gauntlet Hunter (MUSHclient, Lua 5.1)
+-- Commands: ghunt <keyword> | ghunt stop | ghunt status | ghunt map | ghunt image | ghunt reset
+-- ===================================================================
+
+local SENDTO_SCRIPT = (sendto and sendto.script) or 12  -- MUSHclient "run Lua" target
+local MOVE_WAIT = 1.2     -- seconds to wait for the MUD to answer a move
+local MAX_STEPS = 2000    -- safety valve per hunt
+local SCAN_WAIT = 1.0     -- seconds to wait for scan output
+local SCAN_DIRS = {north = "n", south = "s", east = "e", west = "w", up = "u", down = "d"}
+SCAN_ENABLED = true       -- global so tests can switch scanning off
+MAPPER_ENABLED = true     -- global; uses "mapper thisroom" when GMCP is missing
+local MAPPER_WAIT = 0.5   -- seconds to wait for the mapper to answer
+local DIRS = {"n", "e", "s", "w", "u", "d"}
+local OPP = {n = "s", s = "n", e = "w", w = "e", u = "d", d = "u"}
+
+-- All mutable state lives in HUNT so it can be inspected and reset easily.
+HUNT = {
+  hunting = false,
+  target = "",
+  zone = nil,        -- zone we started in; leaving it triggers a walk back
+  cur = nil,         -- GMCP id of the room we are standing in
+  rooms = {},        -- room id -> record; kept until "ghunt reset"
+  seq = 0,           -- increments per move; stale timers are ignored
+  pending = nil,     -- the move we are waiting on
+  capturing = false, -- true while output is being collected for a move
+  buffer = {},       -- output lines received since the last move
+  steps = 0,
+  fallback = false,  -- true when GMCP is missing and rooms are identified from text
+  checked = {},      -- room ids searched for the current keyword (reset each hunt)
+  use_scan = true,   -- false for 'ghunt noscan': mobs that only show in the room
+  keywords = {},     -- lowercase names; a mob matches if its line has any of them
+  verified = false,  -- true once the start room is confirmed to be inside the Gauntlet
+}
+
+local function say(msg)
+  Note("[Gauntlet] " .. msg)
+end
+
+local GMCP_ERR = nil  -- last error from calling gmcp(), shown to the user
+
+local function gmcp_val(path)
+  local ok, v = pcall(gmcp, path)
+  if not ok then
+    GMCP_ERR = tostring(v)
+    return nil
+  end
+  if v ~= nil and tostring(v) ~= "" then
+    return tostring(v)
+  end
+  return nil
+end
+
+-- Current room id, zone and name, read from Aardwolf GMCP room.info.
+local function here()
+  return gmcp_val("room.info.num"), gmcp_val("room.info.zone"), gmcp_val("room.info.name")
+end
+
+local function count_rooms()
+  local n = 0
+  for _ in pairs(HUNT.rooms) do n = n + 1 end
+  return n
+end
+
+local function ensure_room(id, zone, name)
+  local r = HUNT.rooms[id]
+  if not r then
+    r = {id = id, edges = {}, blocked = {}, untried = {}, explored = false,
+         outside = false, visits = 0}
+    HUNT.rooms[id] = r
+  end
+  if zone then r.zone = zone end
+  if name then r.name = name end
+  return r
+end
+
+-- Reads the "[ Exits: n e s ]" line from captured output.
+-- Returns a set of directions and the index of that line, or nil if absent.
+local function parse_exits(lines)
+  for i, l in ipairs(lines) do
+    local inner = l:match("Exits:%s*([^%]]*)")
+    if inner then
+      local exits = {}
+      for tok in inner:gmatch("%a+") do
+        local t = tok:lower()
+        if t ~= "none" and OPP[t:sub(1, 1)] then
+          exits[t:sub(1, 1)] = true
+        end
+      end
+      return exits, i
+    end
+  end
+  return nil, nil
+end
+
+-- True if the output says the last move was refused.
+local function output_says_blocked(lines)
+  for _, l in ipairs(lines) do
+    local s = l:lower()
+    if s:find("alas", 1, true) or s:find("cannot go", 1, true) or s:find("can't go", 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Removes tags such as {rname}, bracketed marks such as (*) and (G), and extra spaces.
+local function clean_name(text)
+  local t = text:gsub("{[^}]*}", "")
+  t = t:gsub("%b()", "")
+  return (t:match("^%s*(.-)%s*$"))
+end
+
+-- No-GMCP room identity from the text: the cleaned room name plus the exits line.
+-- Map drawings (non-ASCII or box lines), and item and mob lines after the exits, are
+-- ignored, because they change from visit to visit. Returns key, zone (the cleaned
+-- name, since there is no zone), name.
+local function locate_from_output(lines)
+  local exits, idx = parse_exits(lines)
+  if not exits then return nil end
+  local name = nil
+  for i = 1, idx - 1 do
+    local raw = lines[i]
+    local l = clean_name(raw)
+    if l ~= "" and not raw:find("[\128-\255]") and not raw:match("^%s*[%+|%-]")
+       and not l:match("^You ") and not l:lower():find("alas", 1, true)
+       and not l:match("^<") and not l:match("^%[") then
+      name = name or l
+    end
+  end
+  name = name or ""
+  local dirs = {}
+  for _, d in ipairs(DIRS) do
+    if exits[d] then table.insert(dirs, d) end
+  end
+  return name .. "|" .. table.concat(dirs, ""), name, name
+end
+
+-- Room identity: GMCP when it is loaded, otherwise from the output text.
+local function locate(lines)
+  if HUNT.fallback then
+    return locate_from_output(lines)
+  end
+  return here()
+end
+
+-- Mapper support. "mapper thisroom" prints the room's ID, Area, Name and exits.
+-- The answer is read back from the end of the output window (GetLineInfo, 0-based).
+-- Exits show "-1" until visited; a room ID means the exit is already known.
+-- If several mapper blocks are in the text, the newest (last) one wins.
+function ParseMapper(lines)
+  local latest, current, section = nil, nil, nil
+  for _, l in ipairs(lines) do
+    local s = l:match("^%s*(.-)%s*$")
+    if s:find("Details about this room", 1, true) then
+      current = {exits = {}}
+      latest = current
+      section = nil
+    elseif current and s:find("Ignore exits mismatch", 1, true) then
+      current = nil
+    elseif current then
+      local dir, dest = s:match('^"(%a+)"%s*=%s*"(%-?%d+)"$')
+      local key, val = s:match("^([%a ]+):%s*(.-)%s*$")
+      if dir then
+        if section == "exits" then current.exits[dir] = dest end
+      elseif key == "Name" then current.name = val
+      elseif key == "ID" then current.id = val
+      elseif key == "Area" then current.area = val
+      elseif key == "Exits" then section = "exits"
+      elseif key == "Exit locks" then section = "locks"
+      elseif key then section = nil
+      end
+    end
+  end
+  if latest and latest.id then return latest end
+  return nil
+end
+
+local function output_count()
+  local ok, n = pcall(GetLinesInBufferCount)
+  if ok and type(n) == "number" then return n end
+  return 0
+end
+
+-- The last `count` lines of the output window, oldest first. Line numbers start at 0,
+-- and the window drops old lines once it is full, so read from the end, not by position.
+local function output_tail(count)
+  local out = {}
+  local n = output_count()
+  for i = math.max(0, n - count), n - 1 do
+    local ok, t = pcall(GetLineInfo, i, 1)
+    if ok and t then table.insert(out, t) end
+  end
+  return out
+end
+
+local function fighting(lines)
+  for _, l in ipairs(lines) do
+    local s = l:lower()
+    if s:find("you are fighting", 1, true) or s:find("already fighting", 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+-- True if the line contains any keyword of the hunt (plain text, not patterns).
+local function matches_target(line)
+  local s = line:lower()
+  for _, kw in ipairs(HUNT.keywords) do
+    if s:find(kw, 1, true) then return true end
+  end
+  return false
+end
+
+-- "any a, b" hunts for a or b. A plain keyword is a single item.
+local function parse_keywords(text)
+  local list = {}
+  local body = text:match("^any%s+(.+)$")
+  if body then
+    for item in (body .. ","):gmatch("([^,]*),") do
+      local k = item:match("^%s*(.-)%s*$")
+      if k ~= "" then table.insert(list, k:lower()) end
+    end
+  elseif text ~= "" and text ~= "any" then
+    table.insert(list, text:lower())
+  end
+  return list
+end
+
+-- Looks for the keyword only after the exits line, so a room description
+-- that happens to contain the word does not count as a mob.
+local function find_target(lines, from_index)
+  for i = from_index, #lines do
+    if matches_target(lines[i]) then
+      return lines[i]
+    end
+  end
+  return nil
+end
+
+-- Breadth-first search over discovered exits. Returns the list of directions
+-- to the nearest room (other than start) that still has untried exits, or nil.
+local function find_path(start)
+  local queue, head = {start}, 1
+  local prev = {[start] = false}
+  while head <= #queue do
+    local rid = queue[head]
+    head = head + 1
+    local r = HUNT.rooms[rid]
+    if r and not r.outside then
+      if rid ~= start and (not r.explored or #r.untried > 0 or not HUNT.checked[rid]) then
+        local path, cur = {}, rid
+        while cur ~= start do
+          local step = prev[cur]
+          table.insert(path, 1, step.dir)
+          cur = step.from
+        end
+        return path
+      end
+      for _, d in ipairs(DIRS) do
+        local nxt = r.edges[d]
+        if nxt and prev[nxt] == nil then
+          prev[nxt] = {from = rid, dir = d}
+          table.insert(queue, nxt)
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- Parses Aardwolf scan output. Section headings look like
+--   "East from here you see:"   "2 East from here you see:"   "Right here you see:"
+-- Mob lines start with "- ". Any other text (a door, the prompt) ends the section.
+-- Returns {dir=, dist=, line=} for each section that lists the target. "Right here" is
+-- reported as dir "here": the target is in this room. Also returns how many headings were
+-- recognized; 0 means the output format was not understood.
+function ParseScan(lines)
+  local hits, headings, cur_dir, cur_dist = {}, 0, nil, nil
+  for _, l in ipairs(lines) do
+    local dist, word = l:match("^%s*(%d*)%s*(%a+) from here you see:%s*$")
+    if l:match("^%s*Right here you see:%s*$") then
+      headings = headings + 1
+      cur_dir = "here"
+      cur_dist = 0
+    elseif word and SCAN_DIRS[word:lower()] then
+      headings = headings + 1
+      cur_dir = SCAN_DIRS[word:lower()]
+      cur_dist = tonumber(dist) or 1
+    elseif l:match("^%s*%-%s") then
+      if cur_dir and matches_target(l) then
+        table.insert(hits, {dir = cur_dir, dist = cur_dist, line = l})
+      end
+    elseif l:match("%S") then
+      cur_dir = nil
+    end
+  end
+  return hits, headings
+end
+
+-- Turns a scan mob line ("     - The wraith") into a name ("wraith"). Articles are dropped
+-- so "the wraith" and "a wraith" are the same mob. Tags and (...) marks are removed.
+local function plain_mob(s)
+  s = s:gsub("^%-%s*", "")
+  s = s:lower():gsub("^the%s+", ""):gsub("^an?%s+", "")
+  return (s:gsub("%s+$", ""))
+end
+
+local function mob_name(line)
+  return plain_mob(clean_name(line))
+end
+
+-- Room-description lines name the mob and then its action: "A giant skeleton lies on the
+-- floor here" gives "giant skeleton". These words end the name.
+local FLOOR_VERB = {}
+for _, v in ipairs({"lies", "lie", "lay", "lays", "sits", "sit", "stands", "stand", "is", "are",
+    "hovers", "hover", "darts", "floats", "float", "wanders", "sleeps", "rests", "wait", "waits",
+    "moves", "flies", "crawls", "slithers", "looms", "lurks", "paces", "kneels", "sprawls",
+    "perches", "hangs", "drifts", "glides"}) do
+  FLOOR_VERB[v] = true
+end
+
+-- A room-description line that places something "here": "... on the floor here." etc.
+-- Items on the floor read the same way, so they can be recorded too.
+local function is_floor_line(line)
+  local low = " " .. line:lower() .. " "
+  return low:find(" here[%.,!]") ~= nil or low:find(" here ") ~= nil
+end
+
+local function floor_name(line)
+  local words = {}
+  for w in clean_name(line):gmatch("%S+") do
+    local bare = w:lower():gsub("%p", "")
+    if FLOOR_VERB[bare] then break end
+    if w:sub(-1) == "," then
+      table.insert(words, w:sub(1, -2))
+      break
+    end
+    table.insert(words, w)
+  end
+  if #words == 0 then return nil end
+  return plain_mob(table.concat(words, " "))
+end
+
+-- Mobs (and floor items) in the room description: the lines after the "[ Exits: ... ]" line,
+-- up to the first blank line or prompt. Returns a list, or nil if there is no exits line.
+local function parse_floor_mobs(lines, exit_idx)
+  if not exit_idx then return nil end
+  local mobs = {}
+  for i = exit_idx + 1, #lines do
+    local l = lines[i]
+    if l:match("^%s*$") or l:match("^%s*%[") then break end
+    if is_floor_line(l) then
+      local name = floor_name(l)
+      if name and name ~= "" then table.insert(mobs, name) end
+    end
+  end
+  return mobs
+end
+
+-- The mobs listed under "Right here you see:" in scan output, i.e. the mobs in this room.
+-- Returns nil if the output had no recognised headings; otherwise a list, possibly empty.
+local function parse_here_mobs(lines)
+  local mobs, headings, in_here = {}, 0, false
+  for _, l in ipairs(lines) do
+    local _, word = l:match("^%s*(%d*)%s*(%a+) from here you see:%s*$")
+    if l:match("^%s*Right here you see:%s*$") then
+      headings = headings + 1
+      in_here = true
+    elseif word and SCAN_DIRS[word:lower()] then
+      headings = headings + 1
+      in_here = false
+    elseif in_here and l:match("^%s*%-%s") then
+      local name = mob_name(l)
+      if name ~= "" then table.insert(mobs, name) end
+    elseif l:match("%S") then
+      in_here = false
+    end
+  end
+  if headings == 0 then return nil end
+  return mobs
+end
+
+-- Removes one direction from a room's untried list, if present.
+local function take_untried(r, d)
+  for i, x in ipairs(r.untried) do
+    if x == d then
+      table.remove(r.untried, i)
+      return
+    end
+  end
+end
+
+local function stop(reason)
+  HUNT.hunting = false
+  HUNT.pending = nil
+  HUNT.capturing = false
+  say(reason)
+end
+
+-- Sends a direction (or "look" when dir is nil) and schedules the arrival check.
+local function send_move(dir, from, returning)
+  HUNT.seq = HUNT.seq + 1
+  HUNT.pending = {from = from, dir = dir, seq = HUNT.seq, returning = returning}
+  HUNT.buffer = {}
+  HUNT.capturing = true
+  if dir then
+    Send(dir)
+  else
+    Send("look")
+  end
+  DoAfterSpecial(MOVE_WAIT, "GauntletArrive(" .. HUNT.seq .. ")", SENDTO_SCRIPT)
+end
+
+-- Chooses the next move: an untried exit here, else the next step toward one.
+local function decide()
+  if not HUNT.hunting then return end
+  if HUNT.steps >= MAX_STEPS then
+    return stop("step limit (" .. MAX_STEPS .. ") reached. Use 'ghunt reset' and try again.")
+  end
+  local r = HUNT.rooms[HUNT.cur]
+  -- A scan sighting first: walk toward the nearest listed target in an open direction.
+  if r and r.scan_hits and #r.scan_hits > 0 then
+    local best = nil
+    for _, h in ipairs(r.scan_hits) do
+      if h.dir ~= "here" and not r.blocked[h.dir] and (best == nil or h.dist < best.dist) then best = h end
+    end
+    r.scan_hits = {}   -- each scan is used once, then we explore normally
+    if best then
+      take_untried(r, best.dir)
+      HUNT.steps = HUNT.steps + 1
+      return send_move(best.dir, HUNT.cur, false)
+    end
+  end
+  if r and #r.untried > 0 then
+    local d = table.remove(r.untried, 1)
+    HUNT.steps = HUNT.steps + 1
+    return send_move(d, HUNT.cur, false)
+  end
+  local path = find_path(HUNT.cur)
+  if path then
+    HUNT.steps = HUNT.steps + 1
+    return send_move(path[1], HUNT.cur, false)
+  end
+  stop("every reachable room has been checked and '" .. HUNT.target .. "' was not found.")
+end
+
+-- Sends "scan" to see mobs in the rooms beyond each exit.
+local function send_scan()
+  HUNT.seq = HUNT.seq + 1
+  HUNT.pending = {kind = "scan", from = HUNT.cur, seq = HUNT.seq}
+  HUNT.buffer = {}
+  HUNT.capturing = true
+  Send("scan")
+  DoAfterSpecial(SCAN_WAIT, "GauntletScan(" .. HUNT.seq .. ")", SENDTO_SCRIPT)
+end
+
+-- Runs SCAN_WAIT seconds after a scan. Stores the sightings, then decides.
+function GauntletScan(seq)
+  local p = HUNT.pending
+  if not HUNT.hunting or not p or p.seq ~= seq or p.kind ~= "scan" then return end
+  HUNT.pending = nil
+  HUNT.capturing = false
+  local hits, headings = ParseScan(HUNT.buffer)
+  if headings == 0 then
+    SCAN_ENABLED = false
+    say("scan output not recognized, so walking only. Send a sample of the scan output to fix the parser.")
+  end
+  local room = ensure_room(p.from)
+  local here = parse_here_mobs(HUNT.buffer)
+  if here then room.mobs = here end   -- every mob in this room, for 'ghunt image'
+  for _, h in ipairs(hits) do
+    if h.dir == "here" then
+      -- The scan lists the target in this room: stop here.
+      return stop("FOUND '" .. HUNT.target .. "' in this room (scan): " .. h.line)
+    end
+  end
+  room.scan_hits = hits
+  return decide()
+end
+
+-- Safeguard: a hunt only runs inside the Gauntlet. Walking outside it would lead the
+-- search away from the maze, so every start checks the zone first.
+local function in_gauntlet(zone)
+  return zone ~= nil and tostring(zone):lower():find("gauntlet", 1, true) ~= nil
+end
+
+-- Second half of an arrival. `minfo` is the mapper's answer when GMCP is missing.
+local function finish_arrival(p, lines, minfo)
+  local id, zone, name
+  if minfo then
+    id, zone, name = minfo.id, minfo.area, minfo.name
+  else
+    id, zone, name = locate(lines)
+  end
+  -- With GMCP or the mapper we have real room ids, so a failed move shows as the same id.
+  local by_id = (not HUNT.fallback) or (minfo ~= nil)
+  if not id and not (p.dir and not by_id) then
+    return stop("couldn't identify this room (" .. (GMCP_ERR or "no GMCP, and the mapper gave no answer") .. "). Type 'ghunt debug'.")
+  end
+
+  -- Safeguard: the start look must show we are in the Gauntlet, or the hunt stops before any move.
+  if not HUNT.verified and not p.dir then
+    if not in_gauntlet(zone) then
+      return stop("not in the Gauntlet (area: " .. tostring(zone or "unknown") .. "). Walk into the Gauntlet, then 'ghunt " .. HUNT.target .. "' again. Nothing was moved.")
+    end
+    HUNT.verified = true
+  end
+
+  if p.dir then
+    local from = ensure_room(p.from)
+    local failed
+    if by_id then
+      failed = (id == p.from)
+    else
+      -- Text mode has no ids, so read the output for a refused move.
+      failed = output_says_blocked(lines) or (id == nil)
+    end
+
+    if failed then
+      -- The move did not take us anywhere.
+      if fighting(lines) then
+        return stop("paused: you are fighting. Finish up, then 'ghunt " .. HUNT.target .. "' again (map kept).")
+      end
+      if p.returning then
+        return stop("could not walk back into the zone. Walk back in by hand, then 'ghunt " .. HUNT.target .. "' again.")
+      end
+      from.blocked[p.dir] = true
+      from.edges[p.dir] = nil
+      HUNT.cur = p.from
+      return decide()
+    end
+
+    -- We stepped out of the zone: mark that exit as off-limits and walk straight back.
+    if zone and HUNT.zone and zone ~= HUNT.zone and not p.returning then
+      local out = ensure_room(id, zone, name)
+      out.outside = true
+      out.explored = true
+      from.blocked[p.dir] = true
+      from.edges[p.dir] = nil
+      HUNT.cur = id
+      say("left the zone via " .. p.dir .. " into room " .. id .. ". Walking back.")
+      return send_move(OPP[p.dir], id, true)
+    end
+
+    from.edges[p.dir] = id  -- learned exit: p.from --dir--> id
+  end
+
+  -- We are now in room `id` (after a move, or after the initial look).
+  if not p.dir and HUNT.zone == nil then HUNT.zone = zone end  -- zone is set from the first room seen
+  HUNT.cur = id
+  local r = ensure_room(id, zone, name)
+  local exits, exit_idx = parse_exits(lines)
+  r.floor = parse_floor_mobs(lines, exit_idx)   -- mobs named in the room description
+  if not r.explored then
+    r.explored = true
+    r.untried = {}
+    for _, d in ipairs(DIRS) do
+      if (exits == nil or exits[d]) and not r.blocked[d] and not r.edges[d] then
+        table.insert(r.untried, d)
+      end
+    end
+  end
+  if minfo then
+    -- The mapper remembers exits from earlier visits, so skip the ones it already knows.
+    for d, dest in pairs(minfo.exits) do
+      if dest ~= "-1" and not r.edges[d] and not r.blocked[d] then
+        r.edges[d] = dest
+        take_untried(r, d)
+        ensure_room(dest)   -- known to the mapper but not yet visited by us
+      end
+    end
+  end
+  r.visits = r.visits + 1
+
+  HUNT.checked[id] = true
+  local hit = find_target(lines, exit_idx and (exit_idx + 1) or 1)
+  if hit then
+    HUNT.hunting = false
+    HUNT.pending = nil
+    HUNT.capturing = false
+    say("FOUND '" .. HUNT.target .. "' in room " .. id .. " (" .. (r.name or "?") .. "): " .. hit)
+    return
+  end
+  if SCAN_ENABLED and HUNT.use_scan then
+    return send_scan()
+  end
+  return decide()
+end
+
+-- Runs MOVE_WAIT seconds after each move or look. With GMCP missing it first asks the
+-- mapper who we are; otherwise the arrival is finished straight away.
+function GauntletArrive(seq)
+  local p = HUNT.pending
+  if not HUNT.hunting or not p or p.seq ~= seq then return end  -- stale timer
+  HUNT.pending = nil
+  HUNT.capturing = false
+  if HUNT.fallback and MAPPER_ENABLED then
+    HUNT.seq = HUNT.seq + 1
+    HUNT.pending = {kind = "mapper", seq = HUNT.seq, p = p, lines = HUNT.buffer}
+    Execute("mapper thisroom")
+    DoAfterSpecial(MAPPER_WAIT, "GauntletMapped(" .. HUNT.seq .. ")", SENDTO_SCRIPT)
+    return
+  end
+  return finish_arrival(p, HUNT.buffer, nil)
+end
+
+-- Runs MAPPER_WAIT seconds after "mapper thisroom" and reads its answer.
+function GauntletMapped(seq)
+  local q = HUNT.pending
+  if not HUNT.hunting or not q or q.seq ~= seq or q.kind ~= "mapper" then return end
+  HUNT.pending = nil
+  local minfo = ParseMapper(output_tail(80))
+  if not minfo then
+    -- Text cannot tell the Gauntlet rooms apart, so do not search without the mapper.
+    return stop("the hunt is stopped: the mapper gave no answer, and text mode can't tell Gauntlet rooms apart. Type 'ghunt debug' to check the mapper read.")
+  end
+  return finish_arrival(q.p, q.lines, minfo)
+end
+
+-- Trigger: collect every output line while a move is in flight.
+function OnHuntLine(name, line, wildcards, styles)
+  if HUNT.hunting and HUNT.capturing and #HUNT.buffer < 300 then
+    table.insert(HUNT.buffer, line)
+  end
+end
+
+local function start_hunt(kw, use_scan)
+  local id, zone, name = here()
+  if zone and not in_gauntlet(zone) then
+    -- GMCP tells us the zone up front, so refuse before sending anything.
+    return say("not in the Gauntlet (area: " .. zone .. "). Walk into the Gauntlet, then 'ghunt' again. Nothing was moved.")
+  end
+  if id == nil and not MAPPER_ENABLED then
+    return say("GMCP is not available and the mapper is turned off (MAPPER_ENABLED), so the hunt can't start.")
+  end
+  local keys = parse_keywords(kw)
+  if #keys == 0 then
+    return say("usage: ghunt any <name>, <name>")
+  end
+  HUNT.keywords = keys
+  HUNT.fallback = (id == nil)
+  HUNT.hunting = true
+  HUNT.target = kw:lower()
+  HUNT.use_scan = use_scan
+  HUNT.zone = zone      -- nil in fallback mode; set from the first room seen
+  HUNT.checked = {}     -- every room is searched again for this keyword
+  HUNT.verified = false -- the start look must confirm we are in the Gauntlet
+  HUNT.steps = 0
+  HUNT.cur = id
+  if id then ensure_room(id, zone, name) end
+  if HUNT.fallback then
+    say("GMCP is not available, so the mapper identifies each room.")
+  end
+  say("hunting '" .. HUNT.target .. "'" .. (use_scan and "" or " without scan") .. " (" .. count_rooms() .. " rooms already mapped).")
+  send_move(nil, id, false)  -- look first, so the start room's mobs and exits are checked
+end
+
+local function sorted_ids()
+  local ids = {}
+  for id in pairs(HUNT.rooms) do table.insert(ids, id) end
+  table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+  return ids
+end
+
+local function show_map()
+  local ids = sorted_ids()
+  say(#ids .. " rooms mapped:")
+  for _, id in ipairs(ids) do
+    local r = HUNT.rooms[id]
+    local parts = {}
+    for _, d in ipairs(DIRS) do
+      if r.edges[d] then table.insert(parts, d .. ">" .. r.edges[d]) end
+      if r.blocked[d] then table.insert(parts, d .. "X") end
+    end
+    Note(string.format("  %-8s %-28s visits=%d  %s%s", id, r.name or "?", r.visits,
+      table.concat(parts, " "), r.outside and "  [outside]" or ""))
+  end
+end
+
+-- Debug probe for the mapper read: runs "mapper thisroom" and reports each step.
+local function debug_mapper()
+  local ok, n = pcall(GetLinesInBufferCount)
+  say("GetLinesInBufferCount: ok=" .. tostring(ok) .. ", value=" .. tostring(n))
+  say("GetLineInfo is a " .. type(GetLineInfo) .. " (should be 'function')")
+  Execute("mapper thisroom")
+  DoAfterSpecial(MAPPER_WAIT, "GauntletMapperDebug()", SENDTO_SCRIPT)
+end
+
+function GauntletMapperDebug()
+  local lines = output_tail(80)
+  say("lines read from the end of the output window: " .. #lines)
+  for i = math.max(1, #lines - 2), #lines do
+    Note("  | " .. lines[i])
+  end
+  local info = ParseMapper(lines)
+  if info then
+    say("mapper answer parsed: ID " .. info.id .. ", area " .. tostring(info.area))
+  else
+    say("mapper answer parsed: NO")
+  end
+end
+
+-- Where 'ghunt image' writes the picture. Leave nil to use the plugin's own folder, or set a
+-- full path here to write somewhere else. Global so the tests can point it elsewhere.
+IMAGE_PATH = nil
+
+-- The path 'ghunt image' writes to: IMAGE_PATH if set, else ghunt_map.svg in the plugin folder
+-- (falling back to MUSHclient's own folder if the plugin folder can't be read).
+local function image_path()
+  if IMAGE_PATH then return IMAGE_PATH end
+  local ok, dir = pcall(function() return GetPluginInfo(GetPluginID(), 20) end)
+  if ok and type(dir) == "string" and dir ~= "" then
+    if dir:match("[\\/]$") then return dir .. "ghunt_map.svg" end
+    return dir .. "\\ghunt_map.svg"
+  end
+  return "ghunt_map.svg"
+end
+
+local function svg_escape(s)
+  return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+
+-- 'ghunt image': an SVG with one row per scanned room and one column per mob. A dark square
+-- means that mob was in that room when it was scanned. Rooms with the same mobs sit together,
+-- and mobs that share rooms are placed next to each other, so clusters show as blocks.
+-- The pair list above the grid gives the room counts for mobs that share rooms.
+function write_image()
+  local ids, unscanned = {}, 0
+  for id, r in pairs(HUNT.rooms) do
+    if r.mobs or r.floor then table.insert(ids, id) else unscanned = unscanned + 1 end
+  end
+  if #ids == 0 then
+    return say("no mob data yet. Hunt first: visiting or scanning a room records the mobs in it.")
+  end
+  table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+
+  -- Which mobs are in each room, how many rooms each mob is in, and how often two mobs share a room.
+  local set_of, count, pair = {}, {}, {}
+  for _, id in ipairs(ids) do
+    local s = {}
+    for _, m in ipairs(HUNT.rooms[id].mobs or {}) do s[m] = true end
+    for _, m in ipairs(HUNT.rooms[id].floor or {}) do s[m] = true end
+    set_of[id] = s
+    local names = {}
+    for m in pairs(s) do
+      table.insert(names, m)
+      count[m] = (count[m] or 0) + 1
+    end
+    for _, a in ipairs(names) do
+      for _, b in ipairs(names) do
+        if a ~= b then
+          pair[a] = pair[a] or {}
+          pair[a][b] = (pair[a][b] or 0) + 1
+        end
+      end
+    end
+  end
+
+  -- Column order: start with the most common mob, then always add the unplaced mob that shares
+  -- the most rooms with the one added last.
+  local mobs = {}
+  for m in pairs(count) do table.insert(mobs, m) end
+  table.sort(mobs, function(a, b)
+    if count[a] ~= count[b] then return count[a] > count[b] end
+    return a < b
+  end)
+  local order, placed = {}, {}
+  if #mobs > 0 then
+    order[1] = mobs[1]
+    placed[mobs[1]] = true
+    while #order < #mobs do
+      local last, best, best_n = order[#order], nil, -1
+      for _, m in ipairs(mobs) do
+        if not placed[m] then
+          local n = (pair[last] and pair[last][m]) or 0
+          if n > best_n then best, best_n = m, n end
+        end
+      end
+      placed[best] = true
+      table.insert(order, best)
+    end
+  end
+
+  -- Row order: rooms whose mob pattern is the same end up next to each other.
+  local rows = {}
+  for _, id in ipairs(ids) do
+    local bits = {}
+    for i, m in ipairs(order) do bits[i] = set_of[id][m] and "1" or "0" end
+    table.insert(rows, {id = id, sig = table.concat(bits)})
+  end
+  table.sort(rows, function(a, b)
+    if a.sig ~= b.sig then return a.sig > b.sig end
+    return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+  end)
+
+  local pair_list = {}
+  for a, row in pairs(pair) do
+    for b, n in pairs(row) do
+      if a < b and n >= 2 then table.insert(pair_list, {a = a, b = b, n = n}) end
+    end
+  end
+  table.sort(pair_list, function(x, y)
+    if x.n ~= y.n then return x.n > y.n end
+    if x.a ~= y.a then return x.a < y.a end
+    return x.b < y.b
+  end)
+
+  -- Layout (pixels).
+  local CELL, LABEL_W, MARGIN, LINE = 14, 90, 20, 16
+  local maxlen = 0
+  for _, m in ipairs(order) do maxlen = math.max(maxlen, #m) end
+  local head_h = math.min(maxlen * 6.5, 230) + 14
+  local body = {}
+  local function add(s) table.insert(body, s) end
+  local function text(x, y, s, size, extra)
+    add(string.format('<text x="%.1f" y="%.1f" font-size="%d"%s>%s</text>',
+      x, y, size, extra or "", svg_escape(s)))
+  end
+
+  local y = MARGIN + 14
+  text(MARGIN, y, string.format("Gauntlet mobs: %d rooms with mob data, %d without, %d mobs",
+    #ids, unscanned, #order), 15, ' font-weight="bold"')
+  y = y + LINE
+  text(MARGIN, y, "Each row is a room, each column a mob. A dark square means that mob was in the room when it was visited or scanned.", 11)
+  y = y + LINE * 2
+  text(MARGIN, y, "Mobs that share rooms (number of rooms with both):", 12, ' font-weight="bold"')
+  y = y + LINE
+  if #pair_list == 0 then
+    text(MARGIN + 10, y, "none yet", 11)
+    y = y + LINE
+  end
+  local shown = math.min(#pair_list, 25)
+  for i = 1, shown do
+    local p = pair_list[i]
+    text(MARGIN + 10, y, string.format("%s + %s: %d rooms", p.a, p.b, p.n), 11)
+    y = y + LINE
+  end
+  if #pair_list > shown then
+    text(MARGIN + 10, y, string.format("... and %d more pairs", #pair_list - shown), 11)
+    y = y + LINE
+  end
+
+  local x0 = MARGIN + LABEL_W
+  local grid_top = y + LINE + head_h
+  local grid_w = #order * CELL
+  local width = math.max(x0 + grid_w + MARGIN, 600)
+  local height = grid_top + #rows * CELL + MARGIN
+
+  for i, m in ipairs(order) do
+    local cx = x0 + (i - 0.5) * CELL
+    add(string.format('<text transform="translate(%.1f,%.1f) rotate(-60)" font-size="11">%s</text>',
+      cx, grid_top - 6, svg_escape(m)))
+  end
+  for r, row in ipairs(rows) do
+    local ry = grid_top + (r - 1) * CELL
+    if r > 1 and rows[r - 1].sig ~= row.sig then
+      add(string.format('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#999"/>', MARGIN, ry, x0 + grid_w, ry))
+    end
+    text(MARGIN, ry + CELL - 3, "room " .. row.id, 10)
+    for i, _ in ipairs(order) do
+      if row.sig:sub(i, i) == "1" then
+        add(string.format('<rect x="%.1f" y="%.1f" width="%d" height="%d" fill="#1f4e79"/>',
+          x0 + (i - 1) * CELL + 1, ry + 1, CELL - 2, CELL - 2))
+      end
+    end
+  end
+
+  local svg = {
+    string.format('<svg xmlns="http://www.w3.org/2000/svg" width="%.0f" height="%.0f" viewBox="0 0 %.0f %.0f" font-family="Segoe UI, Arial, sans-serif">',
+      width, height, width, height),
+    '<rect width="100%" height="100%" fill="#ffffff"/>',
+  }
+  for _, s in ipairs(body) do table.insert(svg, s) end
+  table.insert(svg, "</svg>")
+
+  local path = image_path()
+  local f, err = io.open(path, "w")
+  if not f then
+    return say("could not write " .. path .. " (" .. tostring(err) .. ")")
+  end
+  f:write(table.concat(svg, "\n"), "\n")
+  f:close()
+  say("wrote " .. path .. ": " .. #rows .. " rooms, " .. #order .. " mobs. Open it in a browser.")
+end
+
+-- Alias: ghunt <keyword> | stop | status | map | reset
+function OnHuntAlias(name, line, wildcards, styles)
+  local arg = ((wildcards and wildcards[1]) or ""):match("^%s*(.-)%s*$")
+  local cmd = arg:lower()
+  if arg == "" then
+    say("usage: ghunt <keyword> | ghunt any <a>, <b> | ghunt noscan <keyword> | ghunt stop | ghunt status | ghunt map | ghunt image | ghunt reset")
+  elseif cmd == "stop" then
+    if HUNT.hunting then stop("stopped. Map kept.") else say("not hunting.") end
+  elseif cmd == "status" then
+    if HUNT.hunting then
+      say("hunting '" .. HUNT.target .. "', steps so far: " .. HUNT.steps .. ", rooms mapped: " .. count_rooms())
+    else
+      say("idle. Rooms mapped: " .. count_rooms())
+    end
+  elseif cmd == "map" then
+    show_map()
+  elseif cmd == "image" then
+    write_image()
+  elseif cmd == "debug" then
+    say("gmcp is a " .. type(gmcp) .. " (should be 'function')")
+    for _, p in ipairs({"room.info.num", "room.info.zone", "room.info.name"}) do
+      local ok, v = pcall(gmcp, p)
+      say(p .. ": ok=" .. tostring(ok) .. ", value=" .. tostring(v))
+    end
+    debug_mapper()
+  elseif cmd == "reset" then
+    HUNT.hunting = false
+    HUNT.rooms = {}
+    HUNT.pending = nil
+    HUNT.capturing = false
+    say("map cleared.")
+  else
+    local kw = cmd:match("^noscan%s+(.+)$")
+    if kw then
+      start_hunt(kw, false)   -- for mobs that only show when you are in the room
+    else
+      start_hunt(cmd, true)
+    end
+  end
+end
+]]>
+</script>
+</muclient>

@@ -1,0 +1,182 @@
+GHUNT - Gauntlet Hunter for Aardwolf (MUSHclient)
+=================================================
+
+Finds a mob inside The Gauntlet maze by walking the rooms by trial and error.
+Within one hunt, each room is checked once for the name. The map of exits is kept
+between hunts, so later hunts reuse known routes.
+
+
+COMMANDS
+--------
+  ghunt <name>               Hunt for a mob whose line contains <name>.
+                             Uses scan and checks each room.
+  ghunt any <a>, <b>, ...    Hunt for any of several names. Stops on whichever
+                             appears first, in a scan or in the room.
+                             Example: ghunt any giant skeleton, bones
+  ghunt noscan <name>        Same hunt, but without scanning. Use it for mobs
+                             that only show when you are in the room.
+  ghunt stop                 Stop the hunt. The map is kept.
+  ghunt status               Shows whether a hunt is running, its step count,
+                             and how many rooms are mapped.
+  ghunt map                  Lists every mapped room: id, name, visits, and exits.
+                             Exits are shown as dir>id, or dirX if blocked.
+  ghunt image                Writes ghunt_map.svg (in the plugin folder): a grid of
+                             rooms against the mobs in them. Open it in a browser.
+  ghunt reset                Forgets the map. Use this if the maze has re-randomized.
+  ghunt debug                Checks the GMCP and mapper reads step by step.
+
+Commands are case-insensitive. Names match as plain text inside a line, so
+"bones" matches "a pile of bones". Use the wording the room or scan shows.
+"the giant skeleton" won't match "A giant skeleton is here", so use
+"giant skeleton" instead.
+
+
+WHAT TO EXPECT
+--------------
+  [Gauntlet] hunting 'the wraith' (N rooms already mapped).
+      The hunt has started. The first move is a look, then the mapper is asked
+      where you are.
+
+  [Gauntlet] FOUND 'the wraith' in room 31722 (...)
+      The name is in this room. The hunt stops. Stay here, or use the room id.
+
+  [Gauntlet] FOUND '...' in this room (scan): The wraith
+      The scan shows the name under "Right here". The hunt stops.
+
+  [Gauntlet] every reachable room has been checked and '...' was not found.
+      Every room the search could reach has been visited for this name.
+      The mob may be somewhere you can't reach, or it may have moved.
+
+  [Gauntlet] paused: you are fighting. Finish up, then 'ghunt ...' again (map kept).
+      A move failed because of combat. Finish the fight and hunt again.
+
+  [Gauntlet] step limit (2000) reached. Use 'ghunt reset' and try again.
+      The search ran too long. Reset and try again, or hunt in a smaller area.
+
+  [Gauntlet] left the zone via n into room ... Walking back.
+      A move took you out of the Gauntlet. The plugin walks back and marks that
+      exit as blocked.
+
+  [Gauntlet] could not walk back into the zone. Walk back in by hand, then
+  'ghunt ...' again.
+      You are outside the Gauntlet and the way back failed. Walk back in by hand.
+
+  [Gauntlet] the hunt is stopped: the mapper gave no answer ...
+      The mapper's answer couldn't be read. See REQUIREMENTS and ghunt debug.
+      Nothing was searched, so nothing is reported as "not found".
+
+  [Gauntlet] not in the Gauntlet (area: ...). Nothing was moved.
+      You started 'ghunt' outside the maze. The hunt refuses to start, so you
+      are not walked anywhere. Walk into the Gauntlet, then ghunt again.
+      The check uses the zone or the mapper's area name, which must contain
+      "gauntlet". It runs on every start, including noscan and any.
+
+  [Gauntlet] GMCP is not available and the mapper is turned off ...
+      Turn MAPPER_ENABLED on (see SETTINGS).
+
+  [Gauntlet] couldn't identify this room ...
+      Neither GMCP nor the mapper gave a room id. Type ghunt debug.
+
+
+REQUIREMENTS
+------------
+  1. Aardwolf's mapper plugin, which answers "mapper thisroom". The plugin
+     sends it with Execute, so it runs the same way as typing it.
+  2. The GMCP handler plugin is optional. If it is loaded, room ids come from
+     GMCP. If not, the mapper provides them, and "mapper thisroom" must work.
+  3. The plugin file, gauntlet_hunter.xml, loaded in your world:
+     File > Plugins > Add > gauntlet_hunter.xml. Reload it after each change.
+
+  Without GMCP and without a mapper answer, the hunt stops with a message. Text
+  alone can't tell the Gauntlet's rooms apart, because they share a name and
+  similar exits.
+
+
+SETTINGS (top of the script section in gauntlet_hunter.xml)
+--------
+  MOVE_WAIT       1.2   seconds to wait after a move before reading the room
+  MAPPER_WAIT     0.5   seconds to wait after "mapper thisroom"
+  SCAN_WAIT       1.0   seconds to wait after "scan"
+  MAX_STEPS       2000  moves per hunt before the plugin gives up
+  SCAN_ENABLED    true  scan at each new room; the scan can find mobs in
+                        rooms ahead of you
+  MAPPER_ENABLED  true  ask the mapper for room ids when GMCP is not loaded
+
+  Lower the waits to go faster. Raise them if moves or reads come back wrong.
+
+
+HOW THE SEARCH WORKS
+--------------------
+  - At each new room it reads the room's mob lines after the exits line, and
+    checks for the name there.
+  - With scan on, it also scans, and walks toward a name seen in an adjacent room.
+    A name listed under "Right here" stops the hunt.
+  - It walks unexplored exits first, then the shortest known route to the
+    nearest room it has not yet checked for this name.
+  - The map is kept between hunts, so later hunts reuse known exits. Each new
+    hunt still checks every room again, because mobs move.
+  - Leaving the Gauntlet (a different area) is detected, and the plugin walks back.
+
+
+TIPS
+----
+  - A second hunt takes longer than the first, because every room is checked
+    again. This is expected.
+  - If the maze re-randomizes, run ghunt reset before hunting.
+  - ghunt status before and after a hunt shows whether the map was kept.
+  - Mobs that only show in the room are hunted with ghunt noscan.
+
+
+TROUBLESHOOTING
+---------------
+  Start with ghunt debug. It reports:
+    - whether GMCP is loaded (gmcp is a function)
+    - whether the output window can be read (GetLinesInBufferCount, GetLineInfo)
+    - the last lines read after "mapper thisroom"
+    - whether the mapper answer was parsed (ID, area)
+
+  If the mapper answer is not parsed, check that "mapper thisroom" prints a
+  "Details about this room:" block when typed. Then send the debug output.
+
+  If the plugin walks the wrong way, run ghunt map and compare the room ids
+  with the mapper's ID line. Then ghunt reset.
+
+
+LIMITS
+------
+  - The Gauntlet's exits can re-randomize between entries. A remembered map can
+    then be wrong until it is reset.
+  - Names are matched inside lines. A player whose name contains the word can
+    stop the hunt.
+  - Closed doors are not detected in advance. A closed door shows as a failed move,
+    and that exit is then marked blocked for the map.
+  - The plugin doesn't save the map to disk. Reloading the plugin or restarting
+    MUSHclient clears it.
+  - "image" is a command word, so ghunt image can't hunt for a mob named "image".
+  - Mob data comes from two places: the mobs under "Right here" in each scan, and
+    the mobs named in the room description when you enter a room. The second is
+    how floor mobs (a giant skeleton lying on the floor) get in, since scans
+    don't list them. Names come from the room text, so a mob can appear under a
+    different name than the scan gives it (for example "small flying snake" in
+    the room text and "flying snake" in the scan).
+  - Floor items read the same way as mobs, so a sword lying on the floor can
+    also appear as a column.
+  - The image shows the mobs seen in each room, not mobs that were there at
+    other times. Mobs move, so re-scan a room (ghunt again) to refresh it.
+
+
+MOB MAP IMAGE (ghunt image)
+---------------------------
+  Writes ghunt_map.svg in the plugin folder. Open it in any browser.
+  - Rows are rooms, columns are mobs. A dark square means that mob was in the
+    room when you entered it or scanned it.
+  - Rooms with the same mobs are next to each other, and mobs that share rooms
+    are next to each other, so clusters appear as blocks.
+  - The list at the top gives the number of rooms where two mobs were seen
+    together. Only pairs in two or more rooms are listed.
+  - Rooms you have not entered yet are counted in the header, but not drawn.
+  - The image is built from the map in memory, so run ghunt reset only when
+    you want to start over.
+  - The file goes in the plugin's folder. The path is printed when it is written.
+    To send it somewhere else, set IMAGE_PATH near the top of the script section
+    to a full path (for example C:\maps\ghunt_map.svg).
